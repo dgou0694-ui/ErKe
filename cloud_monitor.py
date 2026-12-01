@@ -14,7 +14,8 @@
    - SMTP_HOST     SMTP 服务器，默认 smtp.qq.com
    - SMTP_PORT     SMTP 端口，默认 465（SSL）
    - TO_EMAIL      收件邮箱
-3. 严格只读：只调用登录、活动列表、活动详情三类读取接口，绝不调用任何报名类写入接口。
+3. 严格只读：只调用登录、活动列表、活动详情、我的活动列表、作业状态查询五类读取接口，
+   绝不调用任何报名 / 取消报名 / 打卡 / 提交作业等写入接口。
 4. --dry-run：只抓取并打印邮件正文，不真正发送，用于本地验证。
 
 用法：
@@ -33,20 +34,24 @@ from email.mime.text import MIMEText
 import requests
 
 BASE = "https://win.9xueqi.com/api/app/client/v1/"
-SCHOOL_CODE = os.environ.get("SCHOOL_CODE", "10361")
-STU_ID = os.environ.get("STU_ID", "")
-STU_PASSWORD = os.environ.get("STU_PASSWORD", "")
-SMTP_USER = os.environ.get("SMTP_USER", "")
-SMTP_CODE = os.environ.get("SMTP_CODE", "")
-SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.qq.com")
-SMTP_PORT = int(os.environ.get("SMTP_PORT", "465"))
-TO_EMAIL = os.environ.get("TO_EMAIL", "")
 
-# 用户条件：由账号实际信息确定，云端无法再调用用户信息接口时可先用环境变量覆盖
-MY_GRADE = os.environ.get("MY_GRADE", "2026")
-MY_COLLEGE = os.environ.get("MY_COLLEGE", "数学与大数据学院")
-MY_MAJOR = os.environ.get("MY_MAJOR", "信息与计算科学")
-MY_CLASS = os.environ.get("MY_CLASS", "信计26-4")
+# 用 `os.environ.get(k) or default` 兜底：环境变量"不存在"或"值为空字符串"都会回退到默认值。
+def env(key, default=""):
+    return os.environ.get(key) or default
+
+SCHOOL_CODE = env("SCHOOL_CODE", "10361")
+STU_ID = env("STU_ID", "")
+STU_PASSWORD = env("STU_PASSWORD", "")
+SMTP_USER = env("SMTP_USER", "")
+SMTP_CODE = env("SMTP_CODE", "")
+SMTP_HOST = env("SMTP_HOST", "smtp.qq.com")
+SMTP_PORT = int(env("SMTP_PORT", "465"))
+TO_EMAIL = env("TO_EMAIL", "")
+
+MY_GRADE = env("MY_GRADE", "2026")
+MY_COLLEGE = env("MY_COLLEGE", "数学与大数据学院")
+MY_MAJOR = env("MY_MAJOR", "信息与计算科学")
+MY_CLASS = env("MY_CLASS", "信计26-4")
 
 DRY_RUN = "--dry-run" in sys.argv
 CST = timezone(timedelta(hours=8))
@@ -117,6 +122,56 @@ def fetch_all_activities(token, max_pages=20, page_size=50):
     return uniq
 
 
+def fetch_my_activities(token, max_pages=5, page_size=50):
+    out, page = [], 1
+    total_pages = 1
+    while page <= max_pages:
+        d = _get("activity/my-list", {
+            "pageNum": page,
+            "pageSize": page_size,
+            "status": "5,6,7,8,9,10,11,12",
+        }, token)
+        if d.get("code") != 0:
+            raise RuntimeError("我的活动列表读取失败: %s" % d.get("msg"))
+        data = d.get("data") or {}
+        lst = data.get("list") or []
+        out.extend(lst)
+        total = data.get("total", 0)
+        ps = data.get("pageSize", page_size) or page_size
+        total_pages = max(1, (int(total) + int(ps) - 1) // int(ps))
+        if page >= total_pages or not lst:
+            break
+        page += 1
+    seen, uniq = set(), []
+    for a in out:
+        if a.get("id") not in seen:
+            seen.add(a.get("id"))
+            uniq.append(a)
+    return uniq
+
+
+def check_homework(token, activity):
+    aid = activity.get("id")
+    d = _get("activity/detail/participant", {"id": aid}, token)
+    if d.get("code") != 0:
+        return None
+    x = d.get("data") or {}
+    need = x.get("isPostHomework")
+    sub = x.get("isSubmitWork")
+    not_submitted = (need == 1 and sub == 0)
+    return {
+        "id": aid,
+        "name": x.get("name", "") or activity.get("name", ""),
+        "status": x.get("status"),
+        "need_homework": need,
+        "submit_status": sub,
+        "not_submitted": not_submitted,
+        "end_time": fmt_ts(x.get("endTime")),
+        "organizer": x.get("organizationName", ""),
+        "url": "https://win.9xueqi.com/#/ActivityShow/%s" % aid,
+    }
+
+
 def grade_ok(detail):
     grades = detail.get("gradeList") or []
     if not grades:
@@ -157,13 +212,11 @@ def check_activity(token, activity):
     joined = x.get("joinMemberCount", 0)
     limit = x.get("peopleLimit", 0)
     now_ms = int(time.time() * 1000)
-
     in_signup = (status == 5)
     has_slot = (limit > joined)
     not_closed = (x.get("enrollEndTime") or 0) > now_ms
     g_ok, g_label = grade_ok(x)
     c_ok, c_label = college_ok(x)
-
     return {
         "id": aid,
         "name": x.get("name", ""),
@@ -181,11 +234,13 @@ def check_activity(token, activity):
     }
 
 
-def build_email(eligible, checked_at):
+def build_email(eligible, checked_at, homework_pending, homework_done_count, homework_total):
     lines = []
-    lines.append("# 青春安理 · 可报名活动汇总")
+    lines.append("# 青春安理 · 每日活动与作业提醒")
     lines.append("")
     lines.append("检查时间：%s（北京时间）" % checked_at)
+    lines.append("")
+    lines.append("## 一、可报名活动")
     lines.append("")
     lines.append("当前共 **%d** 个符合条件、正在报名且有名额的活动。" % len(eligible))
     lines.append("")
@@ -193,7 +248,7 @@ def build_email(eligible, checked_at):
         lines.append("本次检查未发现符合条件且可报名的活动。")
     else:
         for i, a in enumerate(eligible, 1):
-            lines.append("## %d. %s" % (i, a["name"]))
+            lines.append("### %d. %s" % (i, a["name"]))
             lines.append("")
             lines.append("- 剩余名额：**%s / %s**" % (a["remaining"], a["limit"]))
             lines.append("- 报名截止：%s" % (a["enroll_end"] or "未标注"))
@@ -202,8 +257,24 @@ def build_email(eligible, checked_at):
             lines.append("- 地点：%s" % (a["address"] or "未标注"))
             lines.append("- 链接：%s" % a["url"])
             lines.append("")
+    lines.append("## 二、作业提交情况")
+    lines.append("")
+    lines.append("你共参与 **%d** 个活动，其中要求交作业的有 **%d** 个。" % (homework_total, homework_done_count + len(homework_pending)))
+    lines.append("")
+    if not homework_pending:
+        lines.append("所有要求交作业的活动都已提交，无未交作业。")
+    else:
+        lines.append("以下 **%d** 个活动要求交作业但尚未提交：" % len(homework_pending))
+        lines.append("")
+        for i, h in enumerate(homework_pending, 1):
+            lines.append("### %d. %s" % (i, h["name"]))
+            lines.append("")
+            lines.append("- 活动结束：%s" % (h["end_time"] or "未标注"))
+            lines.append("- 组织方：%s" % (h["organizer"] or "未标注"))
+            lines.append("- 链接：%s" % h["url"])
+            lines.append("")
     lines.append("---")
-    lines.append("本邮件由自动监控发出，仅读取信息，不会替你报名。")
+    lines.append("本邮件由自动监控发出，仅读取信息，不会替你报名或交作业。")
     return "\n".join(lines)
 
 
@@ -214,9 +285,7 @@ def send_email(subject, markdown_body):
     msg["Subject"] = subject
     msg["From"] = SMTP_USER
     msg["To"] = TO_EMAIL
-    # 邮件客户端对 Markdown 支持不一，同时提供纯文本版本
     msg.attach(MIMEText(markdown_body, "plain", "utf-8"))
-
     if SMTP_PORT == 465:
         server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30)
     else:
@@ -244,13 +313,32 @@ def main():
 
     eligible = [r for r in results if r["eligible"]]
     eligible.sort(key=lambda x: (x["enroll_end"], -x["remaining"]))
+
+    my_activities = fetch_my_activities(token)
+    hw_results = []
+    for a in my_activities:
+        try:
+            h = check_homework(token, a)
+            if h:
+                hw_results.append(h)
+        except Exception as e:
+            print("WARN homework %s: %s" % (a.get("id"), e), file=sys.stderr)
+        time.sleep(0.15)
+
+    homework_required = [h for h in hw_results if h["need_homework"] == 1]
+    homework_pending = [h for h in homework_required if h["not_submitted"]]
+    homework_done = [h for h in homework_required if not h["not_submitted"]]
+
     checked_at = now_cst().strftime("%Y-%m-%d %H:%M:%S")
-    body = build_email(eligible, checked_at)
-    subject = "【青春安理】可报名活动汇总（%s）" % checked_at
+    body = build_email(eligible, checked_at, homework_pending, len(homework_done), len(hw_results))
+    subject = "【青春安理】活动与作业提醒（%s）" % checked_at
 
     print("检查时间:", checked_at)
     print("扫描活动数:", len(results))
     print("符合条件且可报名:", len(eligible))
+    print("我参与的活动数:", len(hw_results))
+    print("要求交作业的活动数:", len(homework_required))
+    print("未交作业的活动数:", len(homework_pending))
     print("-" * 50)
     print(body)
     print("-" * 50)
